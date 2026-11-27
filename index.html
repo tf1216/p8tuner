@@ -226,7 +226,7 @@ var SPEAKER_ROLES = ["Not used","Front L Tweeter","Front L Mid","Front L Woofer"
   "Center Tweeter","Center Woofer","Center Full","Sub L","Sub R","Subwoofer","Surround L","Surround R"];
 var FILTER_TYPES = ["Linkwitz-Riley", "Bessel", "Butterworth"];
 var MIXER_INPUTS = ["Hi-Level 1","Hi-Level 2","Hi-Level 3","Hi-Level 4","Hi-Level 5","Hi-Level 6","Hi-Level 7","Hi-Level 8","Hi-Level 9","Hi-Level 10",
-  "RCA L","RCA R","Optical/Digital L","Optical/Digital R","Media L","Media R"];
+  "RCA L","RCA R","Digital L (opt/coax)","Digital R (opt/coax)","Media L","Media R"];
 
 // ---------- DSP curves (match the Swift app; PEQ at 96 kHz like the original app) ----------
 
@@ -583,6 +583,7 @@ function setSpeakerType(ch, t) {
 const hasSys = id => (S.sysRaw[id] || []).length >= 8;
 function sysVal(id, i, word) { const p = S.sysRaw[id]; if (!p || p.length <= i + (word ? 1 : 0)) return null; return word ? p[i] | (p[i + 1] << 8) : p[i]; }
 function setSys(id, i, v, word) {
+  if (id === P8.SYS.inputGains) return;   // read-only for now: the amp's 0x92 replies were inconsistent
   const p = (S.sysRaw[id] || []).slice(); if (p.length < 8) return;
   p[i] = v & 255; if (word) p[i + 1] = (v >> 8) & 255;
   if (JSON.stringify(p) === JSON.stringify(S.sysRaw[id])) return;
@@ -600,11 +601,21 @@ function readAll() {
   Link.enqueue(readSystem(P8.SYS.noise, 2, 0));
 }
 function handleFrame(f) {
+  const rec = () => { if (f.payload.length) S.lastReply = { dt: f.dataType, ch: f.channel, p: Array.from(f.payload) }; };
+  try { return handleFrame2(f); } finally { rec(); }
+}
+function handleFrame2(f) {
   if (f.dataType === P8.DT_OUTPUT && f.channel < 12) {
     if (f.len >= 288) { applyFullImage(S.channels[f.channel], f.payload); S.synced.add(f.channel); }
     else if (f.payload.length >= 8) applyBlock(S.channels[f.channel], f.dataID, f.payload);
     invalidateCurves(f.channel);
   } else if (f.dataType === P8.DT_SYSTEM) {
+    // The amp sometimes answers a system read with the previous reply's data again; ignore such echoes.
+    const prev = S.lastReply;
+    if (prev && f.payload.length >= 8 && (prev.dt !== f.dataType || prev.ch !== f.channel) && prev.p.join() === f.payload.join()) {
+      Link.log(false, "Ignored a reply for block " + f.channel.toString(16).toUpperCase() + ": it repeated the previous reply's data");
+      return;
+    }
     S.sysRaw[f.channel] = f.payload;
     if (f.channel === P8.SYS.speakerTypes) for (let i = 0; i < Math.min(12, f.payload.length); i++) S.channels[i].speakerType = f.payload[i];
   }
@@ -1049,10 +1060,10 @@ function levelPanel(ch) {
   const dl = () => { const x = S.channels[ch]; const ms = delayMs(x); return ms.toFixed(2) + " ms · " + u.fromCm(ms * 34.3).toFixed(S.prefs.unit === "cm" ? 1 : 2) + " " + u.name + " · " + x.delay + " samples"; };
   return `<div class="cards">
     <div class="card"><h3>Level & Phase</h3>
-      <div class="ctl"><span>Output level</span><b data-live="${live("gain", () => (S.channels[ch].gain / 2).toFixed(1))}">${(c.gain / 2).toFixed(1)}</b>${slider(() => S.channels[ch].gain, v => edit(ch, [31], x => { x.gain = Math.round(v); }), 0, 120, { step: 1 })}</div>
+      <div class="ctl"><span>Output level <span class="small dim">of 60</span></span><span><input type="text" class="num" style="width:56px" data-gainv data-live="${live("gain", () => (S.channels[ch].gain / 2).toFixed(1))}" value="${(c.gain / 2).toFixed(1)}"></span>${slider(() => S.channels[ch].gain, v => edit(ch, [31], x => { x.gain = Math.round(v); }), 0, 120, { step: 1 })}</div>
       <label><input type="checkbox" data-polar ${c.polar ? "checked" : ""}> Invert polarity (180°)</label>
       ${S.bridges[ch] !== undefined ? `<div class="small dim">Out ${S.bridges[ch] + 1} always stays opposite to this.</div>` : ""}
-      <div class="row" style="margin-top:8px"><span>Limiter threshold</span><button data-lim="-1">−</button><b>${c.limiter}</b><button data-lim="1">+</button></div></div>
+      <div class="ctl" style="margin-top:8px"><span>Phase °</span><span><input type="text" class="num" style="width:56px" data-phase data-live="${live("phase", () => S.channels[ch].limiter)}" value="${c.limiter}"></span>${slider(() => S.channels[ch].limiter, v => edit(ch, [31], x => { x.limiter = Math.round(v); }), 0, 360, { step: 1 })}</div></div>
     <div class="card"><div class="row"><h3 style="margin:0">Delay</h3><span class="grow"></span><div class="seg">${["cm", "in"].map(k => `<button data-unit="${k}" class="${S.prefs.unit === k ? "sel" : ""}">${k}</button>`).join("")}</div></div>
       <div style="margin:6px 0;font-variant-numeric:tabular-nums" data-live="${live("delay", dl)}">${dl()}</div>
       ${slider(() => S.channels[ch].delay, v => edit(ch, [31], x => { x.delay = Math.round(v); }), 0, P8.DELAY_MAX, { step: 1 })}
@@ -1164,9 +1175,9 @@ function pageRouting() {
       <button data-act="bridge" ${newM === newS || isBridged(newM) || isBridged(newS) ? "disabled" : ""}>Bridge…</button></div></div>`;
   const row = n => `<div class="ctl"><span>${MIXER_INPUTS[n] || "Slot " + (n + 1) + " (unused)"}</span><span><input type="text" class="num" style="width:56px" data-mix="${n}" data-live="${live("mix" + n, () => S.channels[mixOut].mix[n])}" value="${c.mix[n]}"></span>
     ${slider(() => S.channels[mixOut].mix[n], v => edit(mixOut, [33 + (n >> 3)], x => { x.mix[n] = Math.round(v); }), 0, 100, { step: 1 })}</div>`;
-  const groups = [["Hi-Level (speaker-level) inputs", [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]], ["RCA (low-level)", [10, 11]], ["Optical / digital (vendor app calls these Bluetooth)", [12, 13]], ["Media player", [14, 15]]];
+  const groups = [["Hi-Level (speaker-level) inputs", [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]], ["RCA (low-level)", [10, 11]], ["Digital: optical + coaxial (vendor app calls these Bluetooth)", [12, 13]], ["Media player", [14, 15]]];
   const mix = `<div class="card"><h3>Input mix</h3><select data-mixout>${editable().map(i => `<option value="${i}" ${mixOut === i ? "selected" : ""}>${esc(displayName(i))}</option>`).join("")}</select>
-    <p class="small dim">How much of each input goes to this output (0–100). Optical and USB aren't in the mixer; the amp routes them itself.</p>
+    <p class="small dim">How much of each input goes to this output (0–100, same numbers as the Dark Audio app). The scale isn't linear: 50 is far quieter than half volume, so use 100 for a full-level input. The wired controller was seen restarting during mixer changes; if it does, let it finish before the next change.</p>
     ${groups.map(([t, ns]) => `<h3 style="margin-top:10px">${t}</h3>${ns.map(row).join("")}`).join("")}
     <details><summary class="small">Show unused slots 17–20</summary>${[16, 17, 18, 19].map(row).join("")}</details></div>`;
   return `<div class="cards">${roles}<div style="display:grid;gap:12px;align-content:start">${bridges}</div>${mix}</div>`;
@@ -1191,8 +1202,8 @@ function pageSystem() {
       <div class="ctl" style="margin-top:6px"><span>Main source attenuation</span><b data-live="${live("att", () => sysVal(P8.SYS.mixer, 1) || 0)}">${sysVal(P8.SYS.mixer, 1) || 0}</b>${hasSys(P8.SYS.mixer) ? slider(() => sysVal(P8.SYS.mixer, 1) || 0, v => setSys(P8.SYS.mixer, 1, Math.round(v)), 0, 100, { step: 1 }) : ""}</div>
       <div class="small" style="margin-top:6px">Sources available on the amp</div>
       ${["Hi-Level", "RCA (Low-Level)", "Bluetooth", "Optical", "Coaxial", "Player", "USB Audio"].map((t, i) => `<label class="small" style="display:inline-block;width:48%"><input type="checkbox" data-bit="${i}" ${bits & (1 << i) ? "checked" : ""} ${dis(P8.SYS.mixer)}> ${t}</label>`).join("")}</div>
-    <div class="card"><h3>Input Source Levels</h3><p class="small dim">Matches each source's loudness so switching inputs doesn't jump in volume.</p>
-      ${levels.map((t, i) => `<div class="ctl"><span>${t}</span><b data-live="${live("lv" + i, () => sysVal(P8.SYS.inputGains, i) || 0)}">${sysVal(P8.SYS.inputGains, i) || 0}</b>${hasSys(P8.SYS.inputGains) ? slider(() => sysVal(P8.SYS.inputGains, i) || 0, v => setSys(P8.SYS.inputGains, i, Math.round(v)), 0, 100, { step: 1 }) : ""}</div>`).join("")}</div>
+    <div class="card"><h3>Input Source Levels</h3><p class="small dim">Matches each source's loudness so switching inputs doesn't jump in volume. Shown for reference only: the amp's replies for these levels were inconsistent, so changing them is switched off for now.</p>
+      ${levels.map((t, i) => `<div class="ctl"><span>${t}</span><b data-live="${live("lv" + i, () => sysVal(P8.SYS.inputGains, i) || 0)}">${sysVal(P8.SYS.inputGains, i) || 0}</b></div>`).join("")}</div>
     <div class="card"><h3>Sound</h3><div class="row">Noise gate ${sel(P8.SYS.noise, 3, [1, 2, 3, 4, 5, 6, 7, 8].map(n => "Grade " + n))}</div>
       <div class="row" style="margin-top:6px">Mode ${sel(P8.SYS.noise, 2, ["High fidelity", "Large dynamic"])}</div>
       <div class="small dim">Mode names come from the original app; their exact effect isn't documented.</div></div></div>
@@ -1253,7 +1264,8 @@ function bind(root) {
   q("[data-xtype]", el => el.onchange = () => { const k = el.dataset.xtype; edit(ch, [32], c => { c[k + "Type"] = +el.value; }); render(); });
   q("[data-xslope]", el => el.onchange = () => { const k = el.dataset.xslope; edit(ch, [32], c => { c[k + "Slope"] = +el.value; }); render(); });
   q("[data-polar]", el => el.onchange = () => { edit(ch, [31], c => { c.polar = el.checked ? 1 : 0; }); render(); });
-  q("[data-lim]", b => b.onclick = () => { edit(ch, [31], c => { c.limiter = Math.max(0, c.limiter + +b.dataset.lim); }); render(); });
+  q("[data-gainv]", el => onCommit(el, () => { const v = parseNum(el.value); if (v !== null) edit(ch, [31], c => { c.gain = Math.min(120, Math.max(0, Math.round(v * 2))); }); render(); }));
+  q("[data-phase]", el => onCommit(el, () => { const v = parseNum(el.value); if (v !== null) edit(ch, [31], c => { c.limiter = Math.min(360, Math.max(0, Math.round(v))); }); render(); }));
   q("[data-dly]", b => b.onclick = () => { edit(ch, [31], c => { c.delay = Math.min(P8.DELAY_MAX, Math.max(0, c.delay + +b.dataset.dly)); }); render(); });
   q("[data-ap]", b => b.onclick = () => { edit(ch, [35], c => { c.apType = Math.min(2, Math.max(0, c.apType + +b.dataset.ap)); }); render(); });
   q("[data-apq]", b => b.onclick = () => { edit(ch, [35], c => { c.apQ = Math.min(255, Math.max(0, c.apQ + +b.dataset.apq)); }); render(); });
