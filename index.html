@@ -480,6 +480,7 @@ const LS = {
 
 const PALETTE = ["#ff9500", "#5ac8fa", "#ff2d55", "#30d158", "#ffd60a", "#bf5af2", "#ff453a", "#66d4cf", "#5e5ce6", "#40c8e0", "#ac8e68", "#0a84ff"];
 const S = {
+  slotNames: {}, slotQueue: [], slotLoading: null, slotWaiting: new Set(),   // the amp's own preset slots 1–6
   channels: Array.from({ length: 12 }, newChannel),
   names: LS.get("names", Array.from({ length: 12 }, (_, i) => "Out " + (i + 1))),
   bridges: LS.get("bridges", {}),        // master index → slave index
@@ -602,6 +603,67 @@ function readAll() {
   for (let c = 0; c < 12; c++) Link.enqueue(readOutput(c));
   Link.enqueue(readSystem(P8.SYS.mixer, 0, 0));
   Link.enqueue(readSystem(P8.SYS.noise, 2, 0));
+  readSlotNames();
+}
+
+// ---------- The amp's own preset slots 1–6 (same as the wired controller) ----------
+// Commands from the original Android app: names = system block 0x86 with user = slot (16 bytes, ≤13 chars);
+// save = name + 12 full output images with user = slot; load = read the 12 outputs with user = slot (then this app
+// writes them back as current, so the amp certainly plays what's shown); clear = all-zero name.
+const SLOT_NAME_MAX = 13;
+function cleanSlotName(s) { return (s || "").replace(/[^\x20-\x7E]/g, "").slice(0, SLOT_NAME_MAX).trim(); }
+function slotTitle(n) { const v = S.slotNames[n]; return v === undefined ? "Slot " + n : v === "" ? "Slot " + n + " (empty)" : v; }
+function readSlotNames() { S.slotQueue = [1, 2, 3, 4, 5, 6]; for (let n = 1; n <= 6; n++) Link.enqueue({ type: P8.READ, user: n, dataType: P8.DT_SYSTEM, channel: P8.SYS.group, dataID: 0, len: 0 }); }
+function handleSlotName(f) {
+  let n = f.user;
+  if (n >= 1 && n <= 6) S.slotQueue = S.slotQueue.filter(x => x !== n);
+  else if (S.slotQueue.length) n = S.slotQueue.shift();
+  else return;
+  const raw = Array.from(f.payload.slice(0, 15));
+  S.slotNames[n] = raw.every(b => b === 0) ? "" : String.fromCharCode(...Array.from(f.payload.slice(0, SLOT_NAME_MAX)).filter(b => b !== 0));
+}
+function namePayload(name) { const b = Array.from(cleanSlotName(name)).map(c => c.charCodeAt(0)); while (b.length < 16) b.push(0); return b; }
+function saveToSlot(n, name) {
+  if (!Link.connected) return "Connect to the amp first.";
+  if (S.synced.size < 12) return "Wait until all 12 outputs have been read from the amp, so the slot gets the real settings.";
+  const clean = cleanSlotName(name);
+  if (!clean) return "Give the slot a name (letters and numbers, up to 13 characters).";
+  Link.log(false, "Saving the current settings to amp slot " + n + " (“" + clean + "”)…");
+  Link.enqueue({ type: P8.WRITE_FRAME, user: n, dataType: P8.DT_SYSTEM, channel: P8.SYS.group, dataID: 0, len: 16, payload: namePayload(clean) });
+  for (let c = 0; c < 12; c++) Link.enqueue({ type: P8.WRITE_FRAME, user: n, dataType: P8.DT_OUTPUT, channel: c, dataID: 0, len: P8.FULL_LEN, payload: fullImage(S.channels[c]) });
+  S.slotNames[n] = clean;
+  return null;
+}
+function loadSlot(n) {
+  if (!Link.connected) return "Connect to the amp first.";
+  if (S.slotLoading) return "Another slot is still loading.";
+  Link.log(false, "Loading amp slot " + n + "…");
+  S.slotLoading = n; S.slotWaiting = new Set([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+  S.synced.clear(); S.failedReads = new Set();
+  for (let c = 0; c < 12; c++) Link.enqueue({ type: P8.READ, user: n, dataType: P8.DT_OUTPUT, channel: c, dataID: 0, len: 0 });
+  return null;
+}
+function slotOutputArrived(c) {
+  if (!S.slotLoading) return;
+  S.slotWaiting.delete(c);
+  if (S.slotWaiting.size) return;
+  const n = S.slotLoading; S.slotLoading = null;
+  sendAll();
+  S.activePreset = "Amp slot " + n + ": " + slotTitle(n); S.snapshot = clone(S.channels);
+  Link.log(false, "Amp slot " + n + " loaded and made current.");
+  toast("Slot " + n + " loaded");
+}
+function slotLoadFailed(n) {
+  if (S.slotLoading !== n) return;
+  S.slotLoading = null; S.slotWaiting = new Set();
+  Link.log(false, "Loading amp slot " + n + " failed: the amp didn't send every output. Nothing was changed.");
+  alert("Couldn't load slot " + n + ": the amp didn't send all 12 outputs, so nothing was changed. Re-read and try again.");
+}
+function clearSlot(n) {
+  if (!Link.connected) return "Connect to the amp first.";
+  Link.enqueue({ type: P8.WRITE_FRAME, user: n, dataType: P8.DT_SYSTEM, channel: P8.SYS.group, dataID: 0, len: 16, payload: new Array(16).fill(0) });
+  S.slotNames[n] = "";
+  return null;
 }
 function handleFrame(f) {
   const rec = () => { if (f.payload.length) S.lastReply = { dt: f.dataType, ch: f.channel, p: Array.from(f.payload) }; };
@@ -609,7 +671,7 @@ function handleFrame(f) {
 }
 function handleFrame2(f) {
   if (f.dataType === P8.DT_OUTPUT && f.channel < 12) {
-    if (f.len >= 288) { applyFullImage(S.channels[f.channel], f.payload); S.synced.add(f.channel); }
+    if (f.len >= 288) { applyFullImage(S.channels[f.channel], f.payload); S.synced.add(f.channel); slotOutputArrived(f.channel); }
     else if (f.payload.length >= 8) applyBlock(S.channels[f.channel], f.dataID, f.payload);
     invalidateCurves(f.channel);
   } else if (f.dataType === P8.DT_SYSTEM) {
@@ -619,6 +681,7 @@ function handleFrame2(f) {
       Link.log(false, "Ignored a reply for block " + f.channel.toString(16).toUpperCase() + ": it repeated the previous reply's data");
       return;
     }
+    if (f.channel === P8.SYS.group && f.payload.length) { handleSlotName(f); scheduleRender(); return; }
     S.sysRaw[f.channel] = f.payload;
     if (f.channel === P8.SYS.speakerTypes) for (let i = 0; i < Math.min(12, f.payload.length); i++) S.channels[i].speakerType = f.payload[i];
   }
@@ -688,7 +751,7 @@ const Link = {
         this.inFlight = null;
         if (!ka) {
           this.log(false, "No reply after 5 tries (dt=" + f.dataType + " ch=" + f.channel + " id=" + (f.dataID || 0) + ") — skipped");
-          if (f.type === P8.READ && f.dataType === P8.DT_OUTPUT) { S.failedReads.add(f.channel); scheduleRender(); }
+          if (f.type === P8.READ && f.dataType === P8.DT_OUTPUT) { S.failedReads.add(f.channel); if (f.user) slotLoadFailed(f.user); scheduleRender(); }
         }
       }
       return;
@@ -1219,13 +1282,31 @@ function pagePresets() {
   const list = presets();
   return `<div class="card"><div class="row"><div><div class="small dim">Current tune</div><b>${S.activePreset ? esc(S.activePreset) : "Unsaved tune"}</b>${isModified() ? ' <span class="pill" style="background:rgba(255,149,0,.25)">Modified</span>' : ""}</div>
       <span class="grow"></span><button data-act="p-save" ${S.activePreset && isModified() ? "" : "disabled"}>Save</button><button class="primary" data-act="p-saveas">Save as new preset…</button></div></div>
-    <div class="card" style="margin-top:12px">${list.length ? list.map((p, i) => `<div class="list-item ${presetSel === i ? "sel" : ""}" data-psel="${i}"><div class="row"><b>${S.activePreset === p.name ? "✓ " : ""}${esc(p.name)}</b><span class="grow"></span>
+    ${slotsCard()}
+    <h3 style="margin:14px 0 0">Saved on this device</h3>
+    <div class="card" style="margin-top:8px">${list.length ? list.map((p, i) => `<div class="list-item ${presetSel === i ? "sel" : ""}" data-psel="${i}"><div class="row"><b>${S.activePreset === p.name ? "✓ " : ""}${esc(p.name)}</b><span class="grow"></span>
         <span class="small dim">${p.modified ? new Date((p.modified + SWIFT_EPOCH) * 1000).toLocaleString() : ""}</span></div>${p.notes ? `<div class="small dim">${esc(p.notes)}</div>` : ""}</div>`).join("")
       : '<p class="dim">No presets yet. Tune your system, then “Save as new preset…”.</p>'}
       <div class="row" style="margin-top:10px"><button data-act="p-load" ${presetSel === null ? "disabled" : ""}>Load</button><button data-act="p-rename" ${presetSel === null ? "disabled" : ""}>Rename…</button>
         <button data-act="p-dup" ${presetSel === null ? "disabled" : ""}>Duplicate</button><button data-act="p-export" ${presetSel === null ? "disabled" : ""}>Export</button>
         <button class="danger" data-act="p-delete" ${presetSel === null ? "disabled" : ""}>Delete…</button><span class="grow"></span><button data-act="p-import">Import…</button></div>
       <p class="small dim">Presets use the same file format as the Mac/iPhone app — export here, import there (and back). Stored in this browser.</p></div>`;
+}
+
+function slotsCard() {
+  const on = Link.connected;
+  const rows = [1, 2, 3, 4, 5, 6].map(n => {
+    const v = S.slotNames[n];
+    return `<div class="row" style="margin-top:6px"><b style="width:22px;text-align:center">${n}</b>
+      <input type="text" maxlength="13" style="width:150px" data-slotname="${n}" placeholder="${v === undefined ? "Not read yet" : "Empty — type a name"}" value="${esc(v || "")}" ${on ? "" : "disabled"}>
+      ${S.slotLoading === n ? '<span class="small dim">Loading…</span>' : ""}<span class="grow"></span>
+      <button data-slotload="${n}" ${on && v && !S.slotLoading ? "" : "disabled"}>Load</button>
+      <button data-slotsave="${n}" ${on && !S.slotLoading ? "" : "disabled"}>Save here</button>
+      <button data-slotclear="${n}" ${on && v ? "" : "disabled"} title="Clear name">✕</button></div>`;
+  }).join("");
+  return `<div class="card" style="margin-top:12px"><h3 style="margin:0">In the amp: preset slots 1–6</h3>
+    <div class="small dim">Stored inside the P8. Slot numbers match the wired controller, so Load here = choosing that preset on the controller.</div>
+    ${on ? "" : '<div class="small" style="color:var(--orange,#f90)">Connect to the amp to see and use its slots.</div>'}${rows}</div>`;
 }
 
 // ---------- Console ----------
@@ -1285,6 +1366,14 @@ function bind(root) {
   q("[data-newm]", el => el.onchange = () => { newM = +el.value; render(); });
   q("[data-news]", el => el.onchange = () => { newS = +el.value; render(); });
   q("[data-mixout]", el => el.onchange = () => { mixOut = +el.value; render(); });
+  q("[data-slotload]", b => b.onclick = () => { const n = +b.dataset.slotload;
+    if (confirm("Load slot " + n + " (“" + slotTitle(n) + "”)?\n\nThe amp switches to this slot's settings now, and this app shows them. Unsaved changes are replaced. Turn the volume down first if the slot is very different.")) { const e = loadSlot(n); if (e) alert(e); render(); } });
+  q("[data-slotsave]", b => b.onclick = () => { const n = +b.dataset.slotsave, el = root.querySelector('[data-slotname="' + n + '"]');
+    const name = cleanSlotName(el ? el.value : ""), old = S.slotNames[n] || "";
+    if (!name) { alert("Type a name for slot " + n + " first (letters and numbers, up to 13 characters)."); return; }
+    if (confirm("Save the current settings to slot " + n + " as “" + name + "”?\n\nAll 12 outputs are stored inside the amp under this slot." + (old ? " This replaces “" + old + "”." : ""))) { const e = saveToSlot(n, name); if (e) alert(e); render(); } });
+  q("[data-slotclear]", b => b.onclick = () => { const n = +b.dataset.slotclear;
+    if (confirm("Clear the name of slot " + n + "? It shows as empty on the controller. (The stored settings stay in the amp until saved over.)")) { const e = clearSlot(n); if (e) alert(e); render(); } });
   q("[data-mix]", el => onCommit(el, () => { const v = parseNum(el.value), n = +el.dataset.mix; if (v !== null) edit(mixOut, [33 + (n >> 3)], c => { c.mix[n] = Math.min(100, Math.max(0, Math.round(v))); }); render(); }));
   q("[data-sys]", el => el.onchange = () => { const [id, idx] = el.dataset.sys.split(",").map(Number); setSys(id, idx, +el.value); render(); });
   q("[data-mmute]", el => el.onchange = () => { setSys(P8.SYS.main, 5, el.checked ? 0 : 1); render(); });   // 1 = sound on
