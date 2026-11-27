@@ -192,13 +192,16 @@ function newChannel() {
 function clone(o) { return JSON.parse(JSON.stringify(o)); }
 function gainDB(b) { return (b.level - 600) / 10; }
 function setGainDB(b, g) { b.level = Math.min(800, Math.max(400, 600 + Math.round(g * 10))); }
-function qOf(bw) { return Q_TABLE[Math.max(0, Math.min(Q_TABLE.length - 1, bw))]; }
-function qIndex(q) { var best = 0, err = Infinity; for (var i = 0; i < Q_TABLE.length; i++) { var e = Math.abs(Q_TABLE[i] - q); if (e < err) { err = e; best = i; } } return best; }
+// Amp bandwidth settings run 4–295 (octaves = setting × 0.01 + 0.05); Q = Q_TABLE[setting − 4]. Below 4 is invalid.
+var BW_MIN = 4, BW_MAX = 295;
+function bwClamp(bw) { return Math.max(BW_MIN, Math.min(BW_MAX, bw)); }
+function qOf(bw) { return Q_TABLE[bwClamp(bw) - BW_MIN]; }
+function qIndex(q) { var best = 0, err = Infinity; for (var i = 0; i < Q_TABLE.length; i++) { var e = Math.abs(Q_TABLE[i] - q); if (e < err) { err = e; best = i; } } return best + BW_MIN; }
 function le16(v) { return [v & 255, (v >> 8) & 255]; }
 function u8(v) { return Math.max(0, v) & 255; }
 
 function block(c, id) {
-  if (id < 31) { var b = c.eq[id]; return le16(b.freq).concat(le16(b.level), le16(b.bw), [u8(b.shf), u8(b.type)]); }
+  if (id < 31) { var b = c.eq[id]; return le16(b.freq).concat(le16(b.level), le16(bwClamp(b.bw)), [u8(b.shf), u8(b.type)]); }
   if (id === 31) return [u8(c.mute), u8(c.polar)].concat(le16(c.gain), le16(c.delay), le16(c.limiter));
   if (id === 32) return le16(c.hpFreq).concat([u8(c.hpType), u8(c.hpSlope)], le16(c.lpFreq), [u8(c.lpType), u8(c.lpSlope)]);
   if (id === 33) return c.mix.slice(0, 8).map(u8);
@@ -379,11 +382,11 @@ function fitShelf(f, high, lo, hi) {
   var g = f.gain || 0, q = f.q || 0.707, pts = logFreqs(48, lo, Math.max(hi, lo * 1.5));
   var want = pts.map(function (p) { return shelfDB(p, f.fc, g, q, high); });
   var centers = logFreqs(28, Math.max(20, f.fc / 4), Math.min(20000, f.fc * 4)), qIdx = [];
-  for (var i = 0; i < Q_TABLE.length; i += 3) if (Q_TABLE[i] <= 3) qIdx.push(i);
+  for (var i = BW_MIN; i <= BW_MAX; i += 3) if (qOf(i) <= 3) qIdx.push(i);
   var best = { cost: Infinity, fc: f.fc, gain: g, bw: qIndex(0.7) };
   centers.forEach(function (c) {
     qIdx.forEach(function (bw) {
-      var qq = Q_TABLE[bw];
+      var qq = qOf(bw);
       for (var k = 0; k <= 12; k++) {
         var gg = Math.max(-20, Math.min(20, g * (0.5 + k * 0.1))), cost = 0;
         for (var j = 0; j < pts.length; j++) { var e = peakingDB(pts[j], c, gg, qq) - want[j]; cost += e * e; }
@@ -392,7 +395,7 @@ function fitShelf(f, high, lo, hi) {
     });
   });
   var maxErr = 0;
-  for (var j = 0; j < pts.length; j++) maxErr = Math.max(maxErr, Math.abs(peakingDB(pts[j], best.fc, best.gain, Q_TABLE[best.bw]) - want[j]));
+  for (var j = 0; j < pts.length; j++) maxErr = Math.max(maxErr, Math.abs(peakingDB(pts[j], best.fc, best.gain, qOf(best.bw)) - want[j]));
   return { fc: best.fc, gain: Math.round(best.gain * 10) / 10, bw: best.bw, maxError: maxErr };
 }
 
@@ -421,7 +424,7 @@ function planREWEQ(filters, ch, replace) {
     var high = shelfIsHigh(f.type);
     if (high !== null) {
       var a = fitShelf(f, high, lo, hi);
-      var peak = { number: f.number, enabled: true, type: "PK", fc: a.fc, gain: a.gain, q: Q_TABLE[a.bw] };
+      var peak = { number: f.number, enabled: true, type: "PK", fc: a.fc, gain: a.gain, q: qOf(a.bw) };
       usable.push({ orig: f, peak: peak, err: a.maxError,
         note: (high ? "High" : "Low") + " shelf " + Math.round(f.fc) + " Hz " + (f.gain >= 0 ? "+" : "") + f.gain.toFixed(1) + " dB → peak at " + Math.round(a.fc) + " Hz (max error " + a.maxError.toFixed(1) + " dB, " + fmtFreq(lo) + "–" + fmtFreq(hi) + " Hz)" });
       return;
@@ -445,7 +448,7 @@ function planREWEQ(filters, ch, replace) {
     var g = Math.round(Math.min(20, Math.max(-20, f.gain)) * 10) / 10;
     if (Math.abs(g - f.gain) > 0.05) notes.push("gain " + f.gain.toFixed(1) + " → " + g.toFixed(1) + " dB (amp limit ±20)");
     var wantQ = f.q || 1; if (!f.q) notes.push("no Q in file, using 1.0");
-    var bw = qIndex(wantQ), gotQ = Q_TABLE[bw];
+    var bw = qIndex(wantQ), gotQ = qOf(bw);
     if (!u.note && Math.abs(gotQ - wantQ) / wantQ > 0.02) notes.push("Q " + wantQ.toFixed(2) + " → " + gotQ.toFixed(2) + " (nearest the amp supports)");
     var band = { freq: freq, level: 600, bw: bw, shf: 0, type: 0 }; setGainDB(band, g);
     plan.items.push({ filter: u.orig, band: free[slots[k]], result: band, notes: notes, shelfError: u.err, poor: (u.err || 0) > POOR_FIT_DB });
@@ -1027,10 +1030,10 @@ function eqPanel(ch) {
     <div class="ctl"><span>Gain</span><span><input type="text" class="num" data-bgain data-live="${live("bgain", () => (gainDB(S.channels[ch].eq[S.band]) >= 0 ? "+" : "") + gainDB(S.channels[ch].eq[S.band]).toFixed(1))}" value="${(gainDB(b) >= 0 ? "+" : "") + gainDB(b).toFixed(1)}"> dB</span>
       ${slider(() => gainDB(S.channels[ch].eq[S.band]), v => edit(ch, [S.band], x => setGainDB(x.eq[S.band], Math.round(v * 10) / 10)), -20, 20, { step: 0.1 })}</div>
     <div class="ctl"><span>Q</span><span><input type="text" class="num" data-bq data-live="${live("bq", () => qOf(S.channels[ch].eq[S.band].bw).toFixed(2))}" value="${qOf(b.bw).toFixed(2)}"></span>
-      ${slider(() => 291 - S.channels[ch].eq[S.band].bw, v => edit(ch, [S.band], x => { x.eq[S.band].bw = 291 - Math.round(v); }), 0, 291, { step: 1 })}</div>
+      ${slider(() => 299 - Math.max(4, Math.min(295, S.channels[ch].eq[S.band].bw)), v => edit(ch, [S.band], x => { x.eq[S.band].bw = 299 - Math.round(v); }), 4, 295, { step: 1 })}</div>
     <details class="small"><summary>Band type (experimental)</summary>
       <div class="row" style="margin-top:6px"><button data-btype="-1">−</button><span>Type code ${b.type}${b.type === 0 ? " (normal EQ)" : ""}</span><button data-btype="1">+</button></div>
-      <div class="dim">The amp stores a filter-type number per band; the original app always uses 0. Other numbers may be shelf or all-pass — unconfirmed. Test with REW at low volume. The graph always draws normal EQ.</div></details>
+      <div class="dim">The amp stores a filter-type number per band; the original app always uses 0. Measured 27 Nov: types 1 and 9 sounded exactly like 0, so this field appears to be ignored. Leave it at 0.</div></details>
     <div class="row" style="margin-top:10px"><button data-act="band-reset">Reset band</button><button data-act="flatten">Flatten all</button>
       <select data-copyeq><option value="">Copy EQ to…</option>${others}</select></div></div>`;
   const strip = `<div><div class="row small" style="margin-bottom:6px"><button data-act="rew-eq">Import REW EQ…</button>${S.eqUndo[ch] ? '<button data-act="undo-eq">Undo REW EQ import</button>' : ""}</div>
