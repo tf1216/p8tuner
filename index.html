@@ -185,7 +185,8 @@ var ISO = [20,25,32,40,50,63,80,100,125,160,200,250,315,400,500,630,800,1000,125
 
 function newChannel() {
   return { eq: ISO.map(function (f) { return { freq: f, level: 600, bw: 25, shf: 0, type: 0 }; }),
-    mute: 0, polar: 0, gain: 120, delay: 0, limiter: 0, hpFreq: 20, hpType: 0, hpSlope: 3, lpFreq: 20000, lpType: 0, lpSlope: 3,
+    mute: 1, polar: 0, gain: 120,   // mute is really "output on" in the amp: 1 = playing, 0 = muted
+    delay: 0, limiter: 0, hpFreq: 20, hpType: 0, hpSlope: 3, lpFreq: 20000, lpType: 0, lpSlope: 3,
     mix: [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0], apType: 0, apQ: 0, apFreq: 1000, speakerType: 0 };
 }
 function clone(o) { return JSON.parse(JSON.stringify(o)); }
@@ -225,7 +226,7 @@ var SPEAKER_ROLES = ["Not used","Front L Tweeter","Front L Mid","Front L Woofer"
   "Center Tweeter","Center Woofer","Center Full","Sub L","Sub R","Subwoofer","Surround L","Surround R"];
 var FILTER_TYPES = ["Linkwitz-Riley", "Bessel", "Butterworth"];
 var MIXER_INPUTS = ["Hi-Level 1","Hi-Level 2","Hi-Level 3","Hi-Level 4","Hi-Level 5","Hi-Level 6","Hi-Level 7","Hi-Level 8","Hi-Level 9","Hi-Level 10",
-  "RCA L","RCA R","Bluetooth L","Bluetooth R","Media L","Media R"];
+  "RCA L","RCA R","Optical/Digital L","Optical/Digital R","Media L","Media R"];
 
 // ---------- DSP curves (match the Swift app; PEQ at 96 kHz like the original app) ----------
 
@@ -486,7 +487,7 @@ const S = {
   meas: {}, targets: { sys: LS.get("target.sys", null), out: {} },
   prefs: LS.get("prefs", { showMeasured: true, showPredicted: true, showTarget: true, smoothing: 6, unit: "cm" }),
   eqUndo: {}, activePreset: null, snapshot: null,
-  log: [], logKeepAlive: false,
+  log: [], logKeepAlive: false, failedReads: new Set(),
 };
 for (let i = 0; i < 12; i++) {
   const m = LS.get("meas." + i, null); if (m) S.meas[i] = m;
@@ -519,8 +520,14 @@ function commit(ch, blocks) {
   });
 }
 /** Change a channel; send the touched 8-byte blocks; mirror to linked partner and bridged half. */
+/** While connected, an output (plus its link partner / bridged half) can only change after it was read from the amp. */
+function canEdit(ch) {
+  if (!Link.connected) return true;
+  return [ch, S.links[ch], S.bridges[ch]].filter(x => x !== undefined).every(x => S.synced.has(x));
+}
 function edit(ch, blocks, fn) {
   const m = bridgeMaster(ch); if (m !== null) ch = m;
+  if (!canEdit(ch)) { toast("Output " + (ch + 1) + " hasn't been read from the amp yet — editing is locked"); return; }
   const before = JSON.stringify(S.channels[ch]);
   fn(S.channels[ch]);
   if (JSON.stringify(S.channels[ch]) === before) return;   // ignore no-op writes
@@ -545,6 +552,7 @@ function syncSlaveLocally(m, s) {
 }
 function resyncBridge(m) {
   const s = S.bridges[m]; if (s === undefined) return;
+  if (Link.connected && !S.synced.has(m)) { toast("Read Out " + (m + 1) + " from the amp first"); return; }
   syncSlaveLocally(m, s);
   Link.enqueue({ type: P8.WRITE_FRAME, dataType: P8.DT_OUTPUT, channel: s, dataID: 0, len: P8.FULL_LEN, payload: fullImage(S.channels[s]) });
 }
@@ -555,6 +563,7 @@ function bridgeOutOfSync(m) {
 }
 function setBridge(m, s) {
   if (m === s || isBridged(m) || isBridged(s)) return;
+  if (Link.connected && !S.synced.has(m)) { toast("Read Out " + (m + 1) + " from the amp first"); return; }
   [m, s].forEach(c => { if (S.links[c] !== undefined) setLink(c, null); });
   S.bridges[m] = s; LS.set("bridges", S.bridges);
   resyncBridge(m);
@@ -562,6 +571,7 @@ function setBridge(m, s) {
 }
 function removeBridge(m) { delete S.bridges[m]; LS.set("bridges", S.bridges); }
 function setSpeakerType(ch, t) {
+  if (Link.connected && (S.sysRaw[P8.SYS.speakerTypes] || []).length < 12) { toast("Speaker roles haven't been read from the amp yet"); return; }
   S.channels[ch].speakerType = t;
   const s = S.bridges[ch]; if (s !== undefined) S.channels[s].speakerType = t;
   const raw = S.sysRaw[P8.SYS.speakerTypes] || [];
@@ -580,7 +590,7 @@ function setSys(id, i, v, word) {
   Link.enqueue({ type: P8.WRITE_FRAME, dataType: P8.DT_SYSTEM, channel: id, dataID: 0, len: 8, payload: p.slice(0, 8) });
 }
 function readAll() {
-  S.synced.clear();
+  S.synced.clear(); S.failedReads = new Set();
   Link.enqueue(readSystem(P8.SYS.softVersion, 119));
   Link.enqueue(readSystem(P8.SYS.inputGains));
   Link.enqueue(readSystem(P8.SYS.main));
@@ -612,13 +622,17 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 const hex = a => Array.from(a, b => ("0" + b.toString(16).toUpperCase()).slice(-2)).join(" ");
 const Link = {
   device: null, wChar: null, connected: false, connecting: false, queue: [], busy: false, last: 0, parser: new FrameParser(),
+  // Stop-and-wait like the vendor app: one request at a time, wait for the amp's reply, resend after 1.5 s, 5 tries.
+  inFlight: null, sentAt: 0, attempts: 0,
   get supported() { return !!(navigator.bluetooth); },
   log(out, text) { S.log.push((out ? "TX " : "   ") + text); if (S.log.length > 600) S.log.splice(0, S.log.length - 600); if (S.page === "console") scheduleRender(); },
-  async connect() {
+  async connect(showAll) {
     if (!this.supported) { alert("This browser has no Web Bluetooth. Use Chrome on Android, Mac, Windows or ChromeOS. On iPhone/iPad use the P8 Tuner app."); return; }
     try {
       this.connecting = true; renderStatus();
-      this.device = await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: [P8.SERVICE] });
+      // The P8 shows up as "DSP_Play(BLE)"; list only likely amps unless "All devices…" was chosen.
+      this.device = await navigator.bluetooth.requestDevice(showAll ? { acceptAllDevices: true, optionalServices: [P8.SERVICE] }
+        : { filters: [{ namePrefix: "DSP" }, { namePrefix: "P8" }, { services: [P8.SERVICE] }], optionalServices: [P8.SERVICE] });
       this.device.addEventListener("gattserverdisconnected", () => this.onDisconnect());
       const server = await this.device.gatt.connect();
       const svc = await server.getPrimaryService(P8.SERVICE);
@@ -630,6 +644,7 @@ const Link = {
         this.parser.feed(Array.from(bytes)).forEach(fr => {
           const ka = fr.dataType === P8.DT_SYSTEM && fr.channel === P8.SYS.keepAlive;
           if (!ka || S.logKeepAlive) this.log(false, "RX dt=" + fr.dataType + " ch=" + fr.channel + " id=" + fr.dataID + " len=" + fr.len + ": " + hex(fr.payload.slice(0, 48)) + (fr.payload.length > 48 ? " …" : ""));
+          this.inFlight = null;   // any frame from the amp answers the request in flight
           handleFrame(fr);
         });
       });
@@ -642,7 +657,7 @@ const Link = {
     }
   },
   disconnect() { if (this.device && this.device.gatt.connected) this.device.gatt.disconnect(); this.onDisconnect(); },
-  onDisconnect() { this.connected = false; this.wChar = null; this.queue = []; this.busy = false; this.parser = new FrameParser(); this.log(false, "Disconnected"); renderStatus(); render(); },
+  onDisconnect() { this.connected = false; this.wChar = null; this.queue = []; this.busy = false; this.inFlight = null; this.parser = new FrameParser(); this.log(false, "Disconnected"); renderStatus(); render(); },
   enqueue(f) {
     if (!this.connected) return;
     if (f.type === P8.WRITE_FRAME) { const k = frameKey(f), i = this.queue.findIndex(q => frameKey(q) === k); if (i >= 0) { this.queue[i] = f; return; } }
@@ -651,8 +666,21 @@ const Link = {
   async tick() {
     if (!this.connected || this.busy || !this.wChar) return;
     const before = this.queue.length;
-    if (this.queue.length) await this.send(this.queue.shift());
-    else if (Date.now() - this.last > 500) await this.send(KEEPALIVE);
+    if (this.inFlight) {
+      if (Date.now() - this.sentAt < 1500) return;   // still waiting for the reply
+      const f = this.inFlight, ka = f === KEEPALIVE;
+      if (this.attempts < 5 && !ka) { this.attempts++; this.log(false, "No reply yet — resending (try " + this.attempts + " of 5)"); await this.send(f); }
+      else {
+        this.inFlight = null;
+        if (!ka) {
+          this.log(false, "No reply after 5 tries (dt=" + f.dataType + " ch=" + f.channel + " id=" + (f.dataID || 0) + ") — skipped");
+          if (f.type === P8.READ && f.dataType === P8.DT_OUTPUT) { S.failedReads.add(f.channel); scheduleRender(); }
+        }
+      }
+      return;
+    }
+    if (this.queue.length) { const f = this.queue.shift(); this.inFlight = f; this.attempts = 1; await this.send(f); }
+    else if (Date.now() - this.last > 1000) { this.inFlight = KEEPALIVE; await this.send(KEEPALIVE); }
     if (before !== this.queue.length) renderStatus();   // only when the queue count changes
   },
   async send(f) {
@@ -669,8 +697,8 @@ const Link = {
         else await this.wChar.writeValue(chunk);
         await sleep(40);
       }
-      await sleep(110);
     } catch (e) { this.log(false, "Write failed: " + e.message); }
+    this.sentAt = Date.now();
     this.busy = false;
   },
 };
@@ -734,7 +762,7 @@ const SWIFT_EPOCH = 978307200; // Swift Date encodes seconds since 2001-01-01
 function presetFrom(name, notes) {
   const links = {}; for (const k in S.links) links[String(k)] = S.links[k];
   const now = Date.now() / 1000 - SWIFT_EPOCH;
-  return { version: 1, name, notes: notes || undefined, channels: clone(S.channels), channelNames: S.names.slice(), links, created: now, modified: now };
+  return { version: 2, name, notes: notes || undefined, channels: clone(S.channels), channelNames: S.names.slice(), links, created: now, modified: now };
 }
 function presets() { return LS.get("presets", []); }
 function savePresets(list) { LS.set("presets", list); }
@@ -747,6 +775,7 @@ function loadPreset(p, toAmp) {
   if (!p.channels || p.channels.length !== 12) { toast("Not a P8 Tuner preset"); return; }
   const roles = S.channels.map(c => c.speakerType);
   S.channels = clone(p.channels).map((c, i) => Object.assign(newChannel(), c, { speakerType: roles[i] }));
+  if (!(p.version >= 2)) S.channels.forEach(c => { c.mute = c.mute === 0 ? 1 : 0; });   // v1 files stored mute inverted
   if (p.channelNames && p.channelNames.length === 12) { S.names = p.channelNames.slice(); LS.set("names", S.names); }
   S.links = {}; if (p.links) for (const k in p.links) if (!isSlave(+k) && !isSlave(p.links[k])) S.links[+k] = p.links[k];
   for (const m in S.bridges) syncSlaveLocally(+m, S.bridges[m]);
@@ -935,7 +964,7 @@ function live(key, fn) { LIVE[key] = fn; return key; }
 function pageOutput() {
   const ch = isSlave(S.sel) ? bridgeMaster(S.sel) : S.sel; S.sel = ch;
   const c = S.channels[ch], out = editable();
-  const outs = `<div class="outsel">${out.map(i => `<button data-out="${i}" class="${i === ch ? "sel" : ""}"><span class="dot" style="background:${PALETTE[i]}"></span>${esc(S.names[i])}${S.bridges[i] !== undefined ? ' <span class="small warn">' + (i + 1) + "+" + (S.bridges[i] + 1) + "</span>" : ""}${S.channels[i].mute ? ' <span class="err">✕</span>' : ""}</button>`).join("")}</div>`;
+  const outs = `<div class="outsel">${out.map(i => `<button data-out="${i}" class="${i === ch ? "sel" : ""}"><span class="dot" style="background:${PALETTE[i]}"></span>${esc(S.names[i])}${S.bridges[i] !== undefined ? ' <span class="small warn">' + (i + 1) + "+" + (S.bridges[i] + 1) + "</span>" : ""}${S.channels[i].mute === 0 ? ' <span class="err">✕</span>' : ""}</button>`).join("")}</div>`;
   const linkOpts = `<option value="-1">Not linked</option>` + out.filter(i => i !== ch).map(i => `<option value="${i}" ${S.links[ch] === i ? "selected" : ""}>Link EQ/X-over with ${esc(S.names[i])}</option>`).join("");
   const header = `<div class="row" style="margin:8px 0">
     <span class="dot" style="background:${PALETTE[ch]};width:14px;height:14px"></span>
@@ -945,8 +974,10 @@ function pageOutput() {
     <span class="grow"></span>
     <label class="small"><input type="checkbox" data-others ${S.showOthers ? "checked" : ""}> Show all channels</label>
     <select data-link style="max-width:260px">${linkOpts}</select>
-    <button data-mute class="${c.mute ? "on" : ""}">${c.mute ? "Muted" : "Mute"}</button></div>`;
-  return outs + header + measurementBar(ch) +
+    <button data-mute class="${c.mute === 0 ? "on" : ""}">${c.mute === 0 ? "Muted" : "Mute"}</button></div>`;
+  const lock = canEdit(ch) ? "" : `<div class="banner amber"><b>🔒 ${S.failedReads.has(ch) ? "The amp didn't send this output's settings, so editing is locked." : "Reading this output from the amp… editing unlocks when it arrives."}</b>
+    <div class="small">This stops placeholder values from overwriting the amp's real settings. <button data-act="reread-out">Read again</button></div></div>`;
+  return outs + lock + header + measurementBar(ch) +
     `<div class="graph-wrap" id="graphWrap"><canvas id="graph"></canvas></div>
     <div class="row" style="margin:12px 0 8px"><div class="seg">${[["eq", "Equalizer"], ["xo", "Crossover"], ["lvl", "Level, Delay & Phase"]].map(([k, t]) => `<button data-tab="${k}" class="${S.tab === k ? "sel" : ""}">${t}</button>`).join("")}</div></div>` +
     ({ eq: eqPanel, xo: xoPanel, lvl: levelPanel }[S.tab])(ch);
@@ -1060,7 +1091,7 @@ function drawGraph() {
   const p = S.prefs, m = S.meas[ch];
   if (p.showTarget) { const t = targetCurve(ch); if (t) path(t, "rgba(255,255,255,.75)", 1.6, [7, 4]); }
   if (m && p.showMeasured) { const mc = measuredCurve(ch); if (mc) path(mc.map(v => v === null ? null : v + m.offset), "rgba(160,160,160,.9)", 1.4); }
-  if (S.showOthers) editable().forEach(i => { if (i !== ch && !S.channels[i].mute) path(GRAPH_FREQS.map(f => channelDB(S.channels[i], f)), PALETTE[i] + "59", 1.2); });
+  if (S.showOthers) editable().forEach(i => { if (i !== ch && S.channels[i].mute !== 0) path(GRAPH_FREQS.map(f => channelDB(S.channels[i], f)), PALETTE[i] + "59", 1.2); });
   const total = GRAPH_FREQS.map(f => channelDB(c, f));
   if (m && p.showPredicted) { const pr = predictedCurve(ch, total); if (pr) path(pr, "rgba(255,214,10,.9)", 2); }
   path(GRAPH_FREQS.map(f => channelDB(c, f, false)), color + "8c", 1, [4, 3]);
@@ -1133,7 +1164,7 @@ function pageRouting() {
       <button data-act="bridge" ${newM === newS || isBridged(newM) || isBridged(newS) ? "disabled" : ""}>Bridge…</button></div></div>`;
   const row = n => `<div class="ctl"><span>${MIXER_INPUTS[n] || "Slot " + (n + 1) + " (unused)"}</span><span><input type="text" class="num" style="width:56px" data-mix="${n}" data-live="${live("mix" + n, () => S.channels[mixOut].mix[n])}" value="${c.mix[n]}"></span>
     ${slider(() => S.channels[mixOut].mix[n], v => edit(mixOut, [33 + (n >> 3)], x => { x.mix[n] = Math.round(v); }), 0, 100, { step: 1 })}</div>`;
-  const groups = [["Hi-Level (speaker-level) inputs", [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]], ["RCA (low-level)", [10, 11]], ["Bluetooth", [12, 13]], ["Media player", [14, 15]]];
+  const groups = [["Hi-Level (speaker-level) inputs", [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]], ["RCA (low-level)", [10, 11]], ["Optical / digital (vendor app calls these Bluetooth)", [12, 13]], ["Media player", [14, 15]]];
   const mix = `<div class="card"><h3>Input mix</h3><select data-mixout>${editable().map(i => `<option value="${i}" ${mixOut === i ? "selected" : ""}>${esc(displayName(i))}</option>`).join("")}</select>
     <p class="small dim">How much of each input goes to this output (0–100). Optical and USB aren't in the mixer; the amp routes them itself.</p>
     ${groups.map(([t, ns]) => `<h3 style="margin-top:10px">${t}</h3>${ns.map(row).join("")}`).join("")}
@@ -1152,7 +1183,7 @@ function pageSystem() {
   return need + `<div class="cards">
     <div class="card"><h3>Volume & Input</h3>
       <div class="ctl"><span>Master volume</span><b data-live="${live("vol", () => (sysVal(P8.SYS.main, 2, true) || 0) + " / 60")}">${vol} / 60</b>${hasSys(P8.SYS.main) ? slider(() => sysVal(P8.SYS.main, 2, true) || 0, v => setSys(P8.SYS.main, 2, Math.round(v), true), 0, 60, { step: 1 }) : ""}</div>
-      <label><input type="checkbox" data-mmute ${sysVal(P8.SYS.main, 5) ? "checked" : ""} ${dis(P8.SYS.main)}> Master mute</label>
+      <label><input type="checkbox" data-mmute ${sysVal(P8.SYS.main, 5) === 0 ? "checked" : ""} ${dis(P8.SYS.main)}> Master mute</label>
       <div class="row" style="margin-top:8px">Current input ${sel(P8.SYS.main, 0, ["Hi-Level", "RCA (Low-Level)", "Bluetooth", "Optical", "Coaxial", "Player", "USB Audio"])}</div></div>
     <div class="card"><h3>Source Behaviour</h3>
       <div class="row">Source at power-on ${sel(P8.SYS.mixer, 2, ["Hi-Level", "RCA (Low-Level)", "Optical", "Coaxial", "Player", "Off"])}</div>
@@ -1188,7 +1219,8 @@ function pageConsole() {
   return `<div class="card"><div class="row"><span class="dim small">Raw Bluetooth traffic, for checking the protocol against the amp.</span><span class="grow"></span>
     <label class="small"><input type="checkbox" data-ka ${S.logKeepAlive ? "checked" : ""}> Show keep-alive</label><button data-act="log-copy">Copy</button><button data-act="log-clear">Clear</button></div>
     <div class="console" id="console">${esc(S.log.join("\n"))}</div>
-    ${Link.connected ? '<p><button data-act="reread">Re-read everything from amp</button></p>' : ""}</div>`;
+    ${Link.connected ? '<p><button data-act="reread">Re-read everything from amp</button></p>'
+      : '<p><button data-act="connect-all">Connect, showing all Bluetooth devices…</button> <span class="small dim">Use this only if the P8 (“DSP_Play(BLE)”) doesn\'t appear with the normal Connect.</span></p>'}</div>`;
 }
 
 // ====================================================================================================
@@ -1240,7 +1272,7 @@ function bind(root) {
   q("[data-mixout]", el => el.onchange = () => { mixOut = +el.value; render(); });
   q("[data-mix]", el => onCommit(el, () => { const v = parseNum(el.value), n = +el.dataset.mix; if (v !== null) edit(mixOut, [33 + (n >> 3)], c => { c.mix[n] = Math.min(100, Math.max(0, Math.round(v))); }); render(); }));
   q("[data-sys]", el => el.onchange = () => { const [id, idx] = el.dataset.sys.split(",").map(Number); setSys(id, idx, +el.value); render(); });
-  q("[data-mmute]", el => el.onchange = () => { setSys(P8.SYS.main, 5, el.checked ? 1 : 0); render(); });
+  q("[data-mmute]", el => el.onchange = () => { setSys(P8.SYS.main, 5, el.checked ? 0 : 1); render(); });   // 1 = sound on
   q("[data-bit]", el => el.onchange = () => { const i = +el.dataset.bit, bits = sysVal(P8.SYS.mixer, 3) || 0; setSys(P8.SYS.mixer, 3, el.checked ? bits | (1 << i) : bits & ~(1 << i)); render(); });
   q("[data-psel]", el => el.onclick = () => { presetSel = +el.dataset.psel; render(); });
   q("[data-psel]", el => el.ondblclick = () => { presetSel = +el.dataset.psel; act("p-load"); });
@@ -1282,6 +1314,8 @@ function act(a) {
       break;
     case "reread-sys": ["inputGains", "main"].forEach(k => Link.enqueue(readSystem(P8.SYS[k]))); Link.enqueue(readSystem(P8.SYS.mixer, 0, 0)); Link.enqueue(readSystem(P8.SYS.noise, 2, 0)); break;
     case "reread": readAll(); break;
+    case "reread-out": S.failedReads.delete(ch); Link.enqueue(readOutput(ch)); render(); break;
+    case "connect-all": Link.connect(true); break;
     case "log-copy": navigator.clipboard.writeText(S.log.join("\n")).then(() => toast("Copied"), () => toast("Couldn't copy")); break;
     case "log-clear": S.log = []; render(); break;
     case "p-saveas": {
