@@ -1372,6 +1372,23 @@ function act(a) {
 
 render();
 
+// Number boxes: clicking or tabbing in selects the whole number, ready to type over.
+document.addEventListener("focusin", e => {
+  const el = e.target;
+  if (!(el instanceof HTMLInputElement) || !el.classList.contains("num")) return;
+  el.dataset.justFocused = "1";
+  el.select();
+  setTimeout(() => { try { el.setSelectionRange(0, el.value.length); } catch (_) {} }, 0);   // iOS Safari
+});
+document.addEventListener("mouseup", e => {
+  const el = e.target;
+  if (el instanceof HTMLInputElement && el.dataset.justFocused) { e.preventDefault(); delete el.dataset.justFocused; }
+});
+document.addEventListener("touchend", e => {
+  const el = e.target;
+  if (el instanceof HTMLInputElement && el.dataset.justFocused) { delete el.dataset.justFocused; setTimeout(() => { try { el.setSelectionRange(0, el.value.length); } catch (_) {} }, 0); }
+});
+
 </script>
 </body>
 </html>
